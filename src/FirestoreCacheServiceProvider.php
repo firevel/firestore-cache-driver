@@ -2,7 +2,6 @@
 
 namespace Firevel\FirestoreCacheDriver;
 
-use Firevel\FirestoreCacheDriver\FirestoreCache;
 use Google\Cloud\Firestore\FirestoreClient;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\ServiceProvider;
@@ -16,13 +15,12 @@ class FirestoreCacheServiceProvider extends ServiceProvider
      */
     public function boot()
     {
-        Cache::extend('firestore', function ($app) {
-            $store = $app['config']['cache.default'];
+        Cache::extend('firestore', function ($app, array $config) {
             return Cache::repository(
                 new FirestoreCache(
-                    new FirestoreClient,
-                    $app['config']["cache.stores.{$store}.collection"],
-                    $this->app['config']['cache.prefix']
+                    new FirestoreClient($config['firestore'] ?? []),
+                    $config['collection'] ?? 'cache',
+                    $config['prefix'] ?? $app['config']['cache.prefix'] ?? ''
                 )
             );
         });
