@@ -130,6 +130,60 @@ class FirestoreCache implements Store
     }
 
     /**
+     * Store an item in the cache if the key does not exist.
+     *
+     * Runs inside a Firestore transaction so only one of several
+     * concurrent callers adds the item.
+     *
+     * @param  string  $key
+     * @param  mixed   $value
+     * @param  int  $seconds
+     * @return bool
+     */
+    public function add($key, $value, $seconds)
+    {
+        $document = $this->getDocument($key);
+
+        return $this->client->runTransaction(function ($transaction) use ($document, $key, $value, $seconds) {
+            $data = $transaction->snapshot($document)->data();
+
+            if (! empty($data) && ! $this->expired((object) $data)) {
+                return false;
+            }
+
+            $transaction->set($document, $this->payload($key, $value, $seconds));
+
+            return true;
+        });
+    }
+
+    /**
+     * Set the expiration of an existing item without changing its value.
+     *
+     * @param  string  $key
+     * @param  int  $seconds
+     * @return bool
+     */
+    public function touch($key, $seconds)
+    {
+        $document = $this->getDocument($key);
+
+        return $this->client->runTransaction(function ($transaction) use ($document, $seconds) {
+            $data = $transaction->snapshot($document)->data();
+
+            if (empty($data) || $this->expired((object) $data)) {
+                return false;
+            }
+
+            $data['expiration'] = $this->expiration($seconds);
+
+            $transaction->set($document, $data);
+
+            return true;
+        });
+    }
+
+    /**
      * Increment the value of an item in the cache.
      *
      * Runs inside a Firestore transaction so concurrent increments

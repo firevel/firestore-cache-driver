@@ -276,6 +276,99 @@ class FirestoreCacheTest extends MockeryTestCase
         $this->assertSame(3, $this->store()->decrement('counter', 2));
     }
 
+    public function testAddStoresItemWhenMissing()
+    {
+        $document = $this->expectDocument('foo');
+        $transaction = $this->expectTransaction($document, null);
+
+        $transaction->shouldReceive('set')
+            ->once()
+            ->with($document, Mockery::on(function ($payload) {
+                $expiration = $payload['expiration']->get()->getTimestamp();
+
+                return $payload['value'] === serialize('bar')
+                    && $payload['key'] === 'foo'
+                    && abs($expiration - (time() + 60)) <= 2;
+            }));
+
+        $this->assertTrue($this->store()->add('foo', 'bar', 60));
+    }
+
+    public function testAddOverwritesExpiredItem()
+    {
+        $document = $this->expectDocument('foo');
+        $transaction = $this->expectTransaction($document, $this->itemData('foo', 'stale', $this->pastTimestamp()));
+
+        $transaction->shouldReceive('set')
+            ->once()
+            ->with($document, Mockery::on(function ($payload) {
+                return $payload['value'] === serialize('bar');
+            }));
+
+        $this->assertTrue($this->store()->add('foo', 'bar', 60));
+    }
+
+    public function testAddDoesNotOverwriteExistingItem()
+    {
+        $document = $this->expectDocument('foo');
+        $transaction = $this->expectTransaction($document, $this->itemData('foo', 'old', $this->futureTimestamp()));
+
+        $transaction->shouldNotReceive('set');
+
+        $this->assertFalse($this->store()->add('foo', 'bar', 60));
+    }
+
+    public function testTouchUpdatesExpirationAndKeepsValue()
+    {
+        $document = $this->expectDocument('foo');
+        $transaction = $this->expectTransaction($document, $this->itemData('foo', 'bar', $this->futureTimestamp(10)));
+
+        $transaction->shouldReceive('set')
+            ->once()
+            ->with($document, Mockery::on(function ($payload) {
+                $expiration = $payload['expiration']->get()->getTimestamp();
+
+                return $payload['value'] === serialize('bar')
+                    && $payload['key'] === 'foo'
+                    && abs($expiration - (time() + 600)) <= 2;
+            }));
+
+        $this->assertTrue($this->store()->touch('foo', 600));
+    }
+
+    public function testTouchReturnsFalseWhenItemIsMissing()
+    {
+        $document = $this->expectDocument('foo');
+        $transaction = $this->expectTransaction($document, null);
+
+        $transaction->shouldNotReceive('set');
+
+        $this->assertFalse($this->store()->touch('foo', 600));
+    }
+
+    public function testTouchReturnsFalseWhenItemIsExpired()
+    {
+        $document = $this->expectDocument('foo');
+        $transaction = $this->expectTransaction($document, $this->itemData('foo', 'bar', $this->pastTimestamp()));
+
+        $transaction->shouldNotReceive('set');
+
+        $this->assertFalse($this->store()->touch('foo', 600));
+    }
+
+    public function testExpirationIsCappedAtForeverTimestamp()
+    {
+        $document = $this->expectDocument('foo');
+
+        $document->shouldReceive('set')
+            ->once()
+            ->with(Mockery::on(function ($payload) {
+                return $payload['expiration']->get()->getTimestamp() === FirestoreCache::FOREVER_TIMESTAMP;
+            }));
+
+        $this->assertTrue($this->store()->put('foo', 'bar', FirestoreCache::FOREVER_TIMESTAMP));
+    }
+
     public function testManyReturnsValuesForEachKey()
     {
         $foo = $this->expectDocument('foo');
