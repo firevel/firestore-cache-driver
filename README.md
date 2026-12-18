@@ -59,5 +59,5 @@ All options besides `driver` are optional:
 
 - Up-to-date limitation https://cloud.google.com/firestore/quotas.
 - Maximum size for a document is 1MB, so keep your cache values small.
-- Maximum write rate to a document is 1 per second (looks like its higher in practice). Increments run in a Firestore transaction, so concurrent increments are safe but may retry under contention. It might affect functionalities based on fast value increase (for example api throttling).
+- Maximum write rate to a document is 1 per second (looks like its higher in practice). `increment()`, `decrement()` and `add()` are atomic: a write only succeeds if the document did not change since it was read, and is retried otherwise. Under very heavy contention on a single key they give up after 25 attempts and throw. It might affect functionalities based on fast value increase (for example api throttling).
 - Firestore can delete one document per call, so operations like `flush()` taking some time.

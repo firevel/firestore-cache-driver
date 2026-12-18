@@ -3,6 +3,10 @@
 namespace Firevel\FirestoreCacheDriver;
 
 use DateTime;
+use Google\Cloud\Core\Exception\AbortedException;
+use Google\Cloud\Core\Exception\ConflictException;
+use Google\Cloud\Core\Exception\FailedPreconditionException;
+use Google\Cloud\Core\Exception\NotFoundException;
 use Google\Cloud\Core\Timestamp;
 use Google\Cloud\Firestore\FirestoreClient;
 use Illuminate\Cache\RetrievesMultipleKeys;
@@ -19,6 +23,13 @@ class FirestoreCache implements Store
      * @var int
      */
     const FOREVER_TIMESTAMP = 9999999999;
+
+    /**
+     * How many times a contended increment, add or touch is attempted.
+     *
+     * @var int
+     */
+    const MAX_ATTEMPTS = 25;
 
     /**
      * Firestore client.
@@ -132,8 +143,7 @@ class FirestoreCache implements Store
     /**
      * Store an item in the cache if the key does not exist.
      *
-     * Runs inside a Firestore transaction so only one of several
-     * concurrent callers adds the item.
+     * Only one of several concurrent callers adds the item.
      *
      * @param  string  $key
      * @param  mixed   $value
@@ -142,18 +152,12 @@ class FirestoreCache implements Store
      */
     public function add($key, $value, $seconds)
     {
-        $document = $this->getDocument($key);
-
-        return $this->client->runTransaction(function ($transaction) use ($document, $key, $value, $seconds) {
-            $data = $transaction->snapshot($document)->data();
-
-            if (! empty($data) && ! $this->expired((object) $data)) {
-                return false;
+        return $this->compareAndSwap($key, function ($data) use ($key, $value, $seconds) {
+            if ($data !== null) {
+                return [null, false];
             }
 
-            $transaction->set($document, $this->payload($key, $value, $seconds));
-
-            return true;
+            return [$this->payload($key, $value, $seconds), true];
         });
     }
 
@@ -166,28 +170,19 @@ class FirestoreCache implements Store
      */
     public function touch($key, $seconds)
     {
-        $document = $this->getDocument($key);
-
-        return $this->client->runTransaction(function ($transaction) use ($document, $seconds) {
-            $data = $transaction->snapshot($document)->data();
-
-            if (empty($data) || $this->expired((object) $data)) {
-                return false;
+        return $this->compareAndSwap($key, function ($data) use ($seconds) {
+            if ($data === null) {
+                return [null, false];
             }
 
-            $data['expiration'] = $this->expiration($seconds);
-
-            $transaction->set($document, $data);
-
-            return true;
+            return [['expiration' => $this->expiration($seconds)], true];
         });
     }
 
     /**
      * Increment the value of an item in the cache.
      *
-     * Runs inside a Firestore transaction so concurrent increments
-     * do not overwrite each other.
+     * Concurrent increments do not overwrite each other.
      *
      * @param  string  $key
      * @param  mixed   $value
@@ -195,25 +190,82 @@ class FirestoreCache implements Store
      */
     public function increment($key, $value = 1)
     {
-        $document = $this->getDocument($key);
-
-        return $this->client->runTransaction(function ($transaction) use ($document, $key, $value) {
-            $data = $transaction->snapshot($document)->data();
-
-            if (empty($data) || $this->expired((object) $data)) {
-                $current = 0;
-                $expiration = 0;
-            } else {
-                $current = intval(unserialize($data['value']));
-                $expiration = $data['expiration'];
+        return $this->compareAndSwap($key, function ($data) use ($key, $value) {
+            if ($data === null) {
+                return [$this->payload($key, $value, 0), $value];
             }
 
-            $new = $current + $value;
+            $new = intval(unserialize($data['value'])) + $value;
 
-            $transaction->set($document, $this->payload($key, $new, $expiration));
-
-            return $new;
+            return [['value' => serialize($new)], $new];
         });
+    }
+
+    /**
+     * Atomically read an item and write it back.
+     *
+     * The callback receives the stored data (null when the item is missing
+     * or expired) and returns [fields to write or null, result]. The write
+     * only succeeds if the document did not change since it was read,
+     * otherwise the whole operation is retried. No locks are held, so
+     * concurrent writers cannot block each other.
+     *
+     * @param  string  $key
+     * @param  callable  $callback
+     * @return mixed
+     *
+     * @throws \Google\Cloud\Core\Exception\ServiceException
+     */
+    protected function compareAndSwap($key, callable $callback)
+    {
+        $document = $this->getDocument($key);
+
+        for ($attempt = 1; ; $attempt++) {
+            $snapshot = $document->snapshot();
+            $data = $snapshot->exists() ? $snapshot->data() : null;
+            $live = ! empty($data) && ! $this->expired((object) $data);
+
+            [$fields, $result] = $callback($live ? $data : null);
+
+            if ($fields === null) {
+                return $result;
+            }
+
+            try {
+                if ($snapshot->exists()) {
+                    $document->update($this->fieldPaths($fields), [
+                        'precondition' => ['updateTime' => $snapshot->updateTime()],
+                    ]);
+                } else {
+                    $document->create($fields);
+                }
+
+                return $result;
+            } catch (ConflictException|FailedPreconditionException|NotFoundException|AbortedException $e) {
+                if ($attempt >= self::MAX_ATTEMPTS) {
+                    throw $e;
+                }
+
+                usleep(random_int(0, min(200, 10 * 2 ** $attempt)) * 1000);
+            }
+        }
+    }
+
+    /**
+     * Convert a field map to the list format expected by update().
+     *
+     * @param  array  $fields
+     * @return array
+     */
+    protected function fieldPaths(array $fields)
+    {
+        $paths = [];
+
+        foreach ($fields as $path => $value) {
+            $paths[] = ['path' => $path, 'value' => $value];
+        }
+
+        return $paths;
     }
 
     /**
