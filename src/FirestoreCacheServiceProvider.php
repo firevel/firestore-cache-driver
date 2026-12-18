@@ -21,7 +21,8 @@ class FirestoreCacheServiceProvider extends ServiceProvider
                     new FirestoreClient($config['firestore'] ?? []),
                     $config['collection'] ?? 'cache',
                     $config['prefix'] ?? $app['config']['cache.prefix'] ?? ''
-                )
+                ),
+                $config
             );
         });
     }
