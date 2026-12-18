@@ -4,26 +4,33 @@ namespace Firevel\FirestoreCacheDriver\Tests;
 
 use Firevel\FirestoreCacheDriver\FirestoreCache;
 use Firevel\FirestoreCacheDriver\FirestoreCacheServiceProvider;
+use Google\Cloud\Firestore\FirestoreClient;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Config\Repository as ConfigRepository;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Support\Facades\Facade;
+use Mockery;
 use PHPUnit\Framework\TestCase;
 
 class FirestoreCacheServiceProviderTest extends TestCase
 {
     protected $app;
 
+    protected $clientConfigs = [];
+
     protected function setUp(): void
     {
         parent::setUp();
 
-        if (! extension_loaded('grpc')) {
-            $this->markTestSkipped('The grpc extension is required to construct a FirestoreClient.');
-        }
-
         $this->app = new Container;
+
+        // Resolve a mock instead of a real client, so no gRPC channel is opened.
+        $this->app->bind(FirestoreClient::class, function ($app, array $parameters) {
+            $this->clientConfigs[] = $parameters['config'];
+
+            return Mockery::mock(FirestoreClient::class);
+        });
 
         $this->app->singleton('config', function () {
             return new ConfigRepository([
@@ -64,25 +71,30 @@ class FirestoreCacheServiceProviderTest extends TestCase
     {
         Facade::clearResolvedInstances();
         Facade::setFacadeApplication(null);
+        Mockery::close();
 
         parent::tearDown();
     }
 
-    /**
-     * A fake service account so FirestoreClient can be constructed offline.
-     */
     protected function firestoreClientConfig()
     {
-        return [
-            'projectId' => 'test-project',
-            'keyFile' => [
-                'type' => 'service_account',
-                'project_id' => 'test-project',
-                'private_key' => 'fake-key',
-                'client_email' => 'test@test-project.iam.gserviceaccount.com',
-                'client_id' => '123',
-            ],
-        ];
+        return ['projectId' => 'test-project'];
+    }
+
+    public function testFirestoreOptionsArePassedToTheClient()
+    {
+        $this->app['cache']->store('firestore');
+
+        $this->assertSame([['projectId' => 'test-project']], $this->clientConfigs);
+    }
+
+    public function testClientGetsNoOptionsByDefault()
+    {
+        $this->app['config']->set('cache.stores.firestore_bare', ['driver' => 'firestore']);
+
+        $this->app['cache']->store('firestore_bare');
+
+        $this->assertSame([[]], $this->clientConfigs);
     }
 
     public function testFirestoreStoreResolvesEvenWhenNotDefaultStore()

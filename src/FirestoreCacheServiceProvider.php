@@ -18,7 +18,7 @@ class FirestoreCacheServiceProvider extends ServiceProvider
         Cache::extend('firestore', function ($app, array $config) {
             return Cache::repository(
                 new FirestoreCache(
-                    new FirestoreClient($config['firestore'] ?? []),
+                    $app->make(FirestoreClient::class, ['config' => $config['firestore'] ?? []]),
                     $config['collection'] ?? 'cache',
                     $config['prefix'] ?? $app['config']['cache.prefix'] ?? ''
                 ),
