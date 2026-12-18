@@ -2,14 +2,11 @@
 
 namespace Firevel\FirestoreCacheDriver;
 
-use Carbon\Carbon;
 use DateTime;
-use Exception;
 use Google\Cloud\Core\Timestamp;
 use Google\Cloud\Firestore\FirestoreClient;
 use Illuminate\Cache\RetrievesMultipleKeys;
 use Illuminate\Contracts\Cache\Store;
-use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\InteractsWithTime;
 
 class FirestoreCache implements Store
@@ -17,9 +14,16 @@ class FirestoreCache implements Store
     use InteractsWithTime, RetrievesMultipleKeys;
 
     /**
+     * Timestamp used for items stored "forever".
+     *
+     * @var int
+     */
+    const FOREVER_TIMESTAMP = 9999999999;
+
+    /**
      * Firestore client.
      *
-     * @var Google\Cloud\Firestore\FirestoreClient
+     * @var \Google\Cloud\Firestore\FirestoreClient
      */
     protected $client;
 
@@ -40,7 +44,7 @@ class FirestoreCache implements Store
     /**
      * Create a new firestore cache store instance.
      *
-     * @param  \Illuminate\Filesystem\Filesystem  $files
+     * @param  \Google\Cloud\Firestore\FirestoreClient  $client
      * @param  string  $collection
      * @param  string  $prefix
      * @return void
@@ -55,7 +59,7 @@ class FirestoreCache implements Store
     /**
      * Retrieve an item from the cache by key.
      *
-     * @param  string|array  $key
+     * @param  string  $key
      * @return mixed
      */
     public function get($key)
@@ -90,13 +94,12 @@ class FirestoreCache implements Store
      * Find item by key.
      *
      * @param string $key
-     * @return object
+     * @return object|null
      */
     public function find($key)
     {
         $data = $this
-            ->getCollection()
-            ->document($this->getPrefix().md5($key))
+            ->getDocument($key)
             ->snapshot()
             ->data();
 
@@ -119,17 +122,9 @@ class FirestoreCache implements Store
      */
     public function put($key, $value, $seconds)
     {
-        $payload = [
-            'value' => serialize($value),
-            'expiration' => $this->expiration($seconds),
-            'key' => $key,
-            'prefix' => $this->getPrefix(),
-        ];
-
         $this
-            ->getCollection()
-            ->document($this->getPrefix().md5($key))
-            ->set($payload);
+            ->getDocument($key)
+            ->set($this->payload($key, $value, $seconds));
 
         return true;
     }
@@ -137,25 +132,34 @@ class FirestoreCache implements Store
     /**
      * Increment the value of an item in the cache.
      *
+     * Runs inside a Firestore transaction so concurrent increments
+     * do not overwrite each other.
+     *
      * @param  string  $key
      * @param  mixed   $value
      * @return int
      */
     public function increment($key, $value = 1)
     {
-        $item = $this->find($key);
+        $document = $this->getDocument($key);
 
-        if (empty($item)) {
-            $this->put($key, $value, 0);
+        return $this->client->runTransaction(function ($transaction) use ($document, $key, $value) {
+            $data = $transaction->snapshot($document)->data();
 
-            return $value;
-        }
+            if (empty($data) || $this->expired((object) $data)) {
+                $current = 0;
+                $expiration = 0;
+            } else {
+                $current = intval(unserialize($data['value']));
+                $expiration = $data['expiration'];
+            }
 
-        $value = intval($item->value) + $value;
+            $new = $current + $value;
 
-        $this->put($key, $value, $item->expiration);
+            $transaction->set($document, $this->payload($key, $new, $expiration));
 
-        return $value;
+            return $new;
+        });
     }
 
     /**
@@ -190,7 +194,9 @@ class FirestoreCache implements Store
      */
     public function forget($key)
     {
-        $this->getCollection()->document($this->getPrefix().md5($key))->delete();
+        $this->getDocument($key)->delete();
+
+        return true;
     }
 
     /**
@@ -211,6 +217,25 @@ class FirestoreCache implements Store
 
         return true;
     }
+
+    /**
+     * Build the document payload for a cache item.
+     *
+     * @param  string  $key
+     * @param  mixed  $value
+     * @param  int|Timestamp  $seconds
+     * @return array
+     */
+    protected function payload($key, $value, $seconds)
+    {
+        return [
+            'value' => serialize($value),
+            'expiration' => $this->expiration($seconds),
+            'key' => $key,
+            'prefix' => $this->getPrefix(),
+        ];
+    }
+
     /**
      * Get the expiration time based on the given seconds.
      *
@@ -222,8 +247,12 @@ class FirestoreCache implements Store
         if ($seconds instanceof Timestamp) {
             return $seconds;
         }
+
         $timestamp = $this->availableAt($seconds);
-        $timestamp = $seconds === 0 || $timestamp > 9999999999 ? 9999999999 : $timestamp;
+
+        if ($seconds === 0 || $timestamp > self::FOREVER_TIMESTAMP) {
+            $timestamp = self::FOREVER_TIMESTAMP;
+        }
 
         return new Timestamp(new DateTime("@$timestamp"));
     }
@@ -238,10 +267,21 @@ class FirestoreCache implements Store
         return $this->prefix;
     }
 
-    /** 
+    /**
+     * Get the document reference for the given cache key.
+     *
+     * @param  string  $key
+     * @return \Google\Cloud\Firestore\DocumentReference
+     */
+    protected function getDocument($key)
+    {
+        return $this->getCollection()->document($this->getPrefix().md5($key));
+    }
+
+    /**
      * Get a collection reference.
      *
-     * @return CollectionReference
+     * @return \Google\Cloud\Firestore\CollectionReference
      */
     protected function getCollection()
     {
